@@ -1,18 +1,19 @@
-"""Reference verification, publication-version detection, and quality audit.
+"""Reference verification, publication-version detection, and quality audit (v0.3.0).
 
-Uses free, open scholarly metadata APIs (Crossref + OpenAlex) with zero API keys
-required and zero extra third-party HTTP dependencies (stdlib urllib only).
+Uses free, open scholarly metadata APIs with zero API keys required and zero
+extra third-party HTTP dependencies (stdlib urllib only):
+  - Crossref API (DOI, print vs online dates, volume/issue/page, preprint links)
+  - OpenAlex API (title/DOI search, citations, venue 2yr mean citedness, h-index, retracted flag)
+  - DataCite API (dataset & non-Crossref DOIs such as 10.5281/zenodo.*, 10.5441/002/edbt.*)
+  - Official doi.org Handle API (authoritative DOI existence verification)
 
-Checks for each reference:
-  1. Existence & metadata accuracy (title similarity, year match, DOI validity)
-  2. Publication version status:
-     - 正式发表版 (Published Version, with volume/issue/pages or print record)
-     - 在线优先版 (Online First / Early Access, online only without final print/issue)
-     - 预印本 (Preprint: arXiv / bioRxiv / SSRN / posted-content), plus checks if
-       a formal peer-reviewed published version already exists
-     - 已撤稿高危警告 (Retracted)
-  3. Academic quality & impact signals (citations, venue type, venue 2yr mean
-     citedness ≈ IF proxy, venue h-index, peer-reviewed vs repository)
+Key v0.3.0 improvements (driven by real 58-reference IJAR manuscript stress test):
+  1. Never display low-confidence fuzzy candidates (< 0.65) as "matched title".
+  2. Resolve non-Crossref DOIs via DataCite + doi.org Handle API; never overwrite
+     a confirmed DOI with a fuzzy Crossref title match.
+  3. Better title extraction & OpenAlex fallback for JMLR / conference papers without DOIs.
+  4. Distinguish online-first year vs print-volume year (collect all valid years;
+     1-year publisher offset produces an informational note rather than a false MISMATCH).
 """
 
 from __future__ import annotations
@@ -23,20 +24,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 from docx import Document
 
-USER_AGENT = "dsh-stat-paper-sync/0.2.0 (mailto:stat-paper-sync@example.org)"
+USER_AGENT = "dsh-stat-paper-sync/0.3.0 (mailto:stat-paper-sync@example.org)"
 
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
 ARXIV_RE = re.compile(r"\barXiv\s*[:：]?\s*(\d{4}\.\d{4,5}(?:v\d+)?)\b", re.IGNORECASE)
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19\d{2}|20[0-2]\d)\b")
 REF_HEADING_RE = re.compile(r"^\s*(参考文献|references|bibliography)\s*$", re.IGNORECASE)
 REF_PREFIX_RE = re.compile(r"^\s*(?:\[\d+\]|\(\d+\)|\d+[\.、\)])\s*")
+
+MIN_FUZZY_CONFIDENCE = 0.65
 
 
 def _http_get_json(url: str, timeout: float = 12.0) -> dict[str, Any] | None:
@@ -56,13 +60,12 @@ def _title_similarity(a: str, b: str) -> float:
     na, nb = _norm_title(a), _norm_title(b)
     if not na or not nb:
         return 0.0
-    if na in nb or nb in na:
+    if len(na) >= 12 and len(nb) >= 12 and (na in nb or nb in na):
         return max(SequenceMatcher(None, na, nb).ratio(), 0.90)
     return SequenceMatcher(None, na, nb).ratio()
 
 
 def extract_references_from_docx(docx_path: str) -> list[str]:
-    """Extract reference entries from the References / 参考文献 section of a .docx."""
     doc = Document(docx_path)
     refs: list[str] = []
     in_refs = False
@@ -74,7 +77,6 @@ def extract_references_from_docx(docx_path: str) -> list[str]:
             in_refs = True
             continue
         if in_refs:
-            # Stop if another major appendix/acknowledgement heading begins
             if re.match(r"^(致谢|附录|appendix|acknowledg)", txt, re.IGNORECASE) and len(txt) < 20:
                 break
             if len(txt) >= 15:
@@ -84,13 +86,7 @@ def extract_references_from_docx(docx_path: str) -> list[str]:
 
 def extract_references_from_text(text: str) -> list[str]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    out: list[str] = []
-    for ln in lines:
-        if REF_HEADING_RE.match(ln):
-            continue
-        if len(ln) >= 15:
-            out.append(ln)
-    return out
+    return [ln for ln in lines if not REF_HEADING_RE.match(ln) and len(ln) >= 15]
 
 
 @dataclass
@@ -112,41 +108,58 @@ def parse_reference_string(raw: str, index: int) -> ParsedRef:
     m_arxiv = ARXIV_RE.search(cleaned)
     arxiv_id = m_arxiv.group(1) if m_arxiv else None
 
-    years = [int(y) for y in YEAR_RE.findall(cleaned)]
-    year = years[0] if years else None
+    # Strip URLs & DOIs before extracting years/title to avoid URL numbers polluting year/title
+    no_url = URL_RE.sub("", cleaned)
+    no_url = re.sub(r"\bdoi\s*[:：]?\s*10\.\S+", "", no_url, flags=re.IGNORECASE).strip()
 
-    # Heuristic title extraction:
-    # 1) Quoted title "..." or “...” or 《...》
-    # 2) GB/T 7714 format: Author. Title[J/OL]. Journal, Year...
-    # 3) APA/IEEE format: Author (Year). Title. Journal...
+    years = [int(y) for y in YEAR_RE.findall(no_url)]
+    year = years[-1] if years else None
+    # If author (YYYY) pattern appears near start, prefer that year
+    m_paren_yr = re.search(r"\(\s*(19\d{2}|20[0-2]\d)\s*\)", no_url)
+    if m_paren_yr:
+        year = int(m_paren_yr.group(1))
+
     title_guess = ""
-    m_quote = re.search(r'[“"《]([^”"》]{6,220})[”"》]', cleaned)
+    m_quote = re.search(r'[“"《]([^”"》]{6,220})[”"》]', no_url)
     if m_quote:
         title_guess = m_quote.group(1).strip()
     else:
-        m_gbt = re.search(r"[\.。]\s*([^\.。]{6,220}?)\s*\[(?:J|M|C|D|R|EB|OL|J/OL|EB/OL)\]", cleaned, re.IGNORECASE)
+        m_gbt = re.search(r"[\.。]\s*([^\.。]{6,220}?)\s*\[(?:J|M|C|D|R|EB|OL|J/OL|EB/OL)\]", no_url, re.IGNORECASE)
         if m_gbt:
             title_guess = m_gbt.group(1).strip()
         else:
-            # Split by period and pick the longest non-author, non-URL segment
+            # Handle Elsevier / IJAR style: "A. Author, B. Author, Title here, Journal Name 18 (2018) 1-78."
+            # Split by period first; if only 1-2 long segments, try comma-separated clause after author list
             parts = [
                 seg.strip()
-                for seg in re.split(r"(?<![A-Z])\.\s+|。\s*", cleaned)
-                if seg.strip() and "http" not in seg.lower() and "doi" not in seg.lower()
+                for seg in re.split(r"(?<![A-Z])\.\s+|。\s*", no_url)
+                if seg.strip()
             ]
-            # Filter out segments that look purely like author lists or year/volume
-            candidates = [p for p in parts[1:] if len(p) >= 10 and not re.match(r"^\(?\d{4}\)?$", p)]
+            # Filter out segments that look like author lists (many initials like "J. Smith, A. Doe") or venue+pages
+            def _looks_like_authors(seg: str) -> bool:
+                initials = len(re.findall(r"\b[A-Z]\.", seg))
+                return initials >= 2 or seg.lower().endswith("et al")
+
+            candidates = [
+                p for p in parts
+                if len(p) >= 12 and not re.match(r"^\(?\d{4}\)?$", p) and not _looks_like_authors(p)
+            ]
+            if not candidates and "," in no_url:
+                # Elsevier comma-delimited style: pick longest comma-delimited phrase that isn't authors/venue
+                comma_segs = [s.strip() for s in no_url.split(",") if len(s.strip()) >= 15 and not _looks_like_authors(s.strip())]
+                candidates = comma_segs
             if candidates:
                 title_guess = max(candidates[:3], key=len)
             elif parts:
                 title_guess = max(parts, key=len)
 
-    # Remove trailing [J] / (2023) artifacts from title_guess
-    title_guess = re.sub(r"\[(?:J|M|C|D|R|EB|OL|J/OL|EB/OL)\]", "", title_guess, flags=re.IGNORECASE).strip(" .。,:;()（）")
+    title_guess = re.sub(r"\[(?:J|M|C|D|R|EB|OL|J/OL|EB/OL)\]", "", title_guess, flags=re.IGNORECASE)
+    title_guess = re.sub(r"\b(?:Journal of Machine Learning Research|JMLR)\b.*$", "", title_guess, flags=re.IGNORECASE)
+    title_guess = title_guess.strip(" .。,:;()（）")
 
     has_vip = bool(
-        re.search(r"\b\d+\s*\(\d+\)\s*[:：]\s*\d+", cleaned)
-        or re.search(r"pp\.\s*\d+|pages?\s+\d+|\b\d+\s*[-–—]\s*\d+\b", cleaned, re.IGNORECASE)
+        re.search(r"\b\d+\s*\(\d+\)\s*[:：]?\s*\d+", no_url)
+        or re.search(r"pp\.\s*\d+|pages?\s+\d+|\b\d+\s*[-–—]\s*\d+\b", no_url, re.IGNORECASE)
     )
 
     return ParsedRef(
@@ -160,29 +173,29 @@ def parse_reference_string(raw: str, index: int) -> ParsedRef:
     )
 
 
+# ---------------------------------------------------------------------------
+# API Clients: Crossref, OpenAlex, DataCite, doi.org Handle API
+# ---------------------------------------------------------------------------
+
 def _query_crossref_by_doi(doi: str) -> dict[str, Any] | None:
     url = f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='')}"
     data = _http_get_json(url)
     return data.get("message") if isinstance(data, dict) else None
 
 
-def _query_crossref_by_title(query: str) -> dict[str, Any] | None:
+def _query_crossref_by_title(query: str) -> tuple[dict[str, Any] | None, float]:
     q = urllib.parse.quote(query[:220])
-    url = f"https://api.crossref.org/works?query.bibliographic={q}&rows=3"
+    url = f"https://api.crossref.org/works?query.bibliographic={q}&rows=5"
     data = _http_get_json(url)
     items = (data or {}).get("message", {}).get("items", [])
-    if not items:
-        return None
-    best = None
-    best_sim = -1.0
+    best, best_sim = None, 0.0
     for it in items:
         titles = it.get("title") or []
         t = titles[0] if titles else ""
         sim = _title_similarity(query, t)
         if sim > best_sim:
-            best_sim = sim
-            best = it
-    return best
+            best, best_sim = it, sim
+    return best, best_sim
 
 
 def _query_openalex_by_doi(doi: str) -> dict[str, Any] | None:
@@ -190,22 +203,40 @@ def _query_openalex_by_doi(doi: str) -> dict[str, Any] | None:
     return _http_get_json(url)
 
 
-def _query_openalex_by_title(query: str) -> dict[str, Any] | None:
+def _query_openalex_by_title(query: str) -> tuple[dict[str, Any] | None, float]:
     q = urllib.parse.quote(query[:220])
-    url = f"https://api.openalex.org/works?search={q}&per-page=3"
+    url = f"https://api.openalex.org/works?search={q}&per-page=5"
     data = _http_get_json(url)
     results = (data or {}).get("results", [])
-    if not results:
-        return None
-    best = None
-    best_sim = -1.0
+    best, best_sim = None, 0.0
     for it in results:
         t = it.get("display_name") or it.get("title") or ""
         sim = _title_similarity(query, t)
         if sim > best_sim:
-            best_sim = sim
-            best = it
-    return best
+            best, best_sim = it, sim
+    return best, best_sim
+
+
+def _query_datacite_by_doi(doi: str) -> dict[str, Any] | None:
+    url = f"https://api.datacite.org/dois/{urllib.parse.quote(doi, safe='/')}"
+    data = _http_get_json(url)
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        return data["data"].get("attributes")
+    return None
+
+
+def _verify_doi_handle(doi: str) -> str | None:
+    """Verify DOI existence via official doi.org Handle REST API; returns target URL if valid."""
+    url = f"https://doi.org/api/handles/{urllib.parse.quote(doi, safe='/')}"
+    data = _http_get_json(url)
+    if not isinstance(data, dict) or data.get("responseCode") != 1:
+        return None
+    for v in data.get("values") or []:
+        if v.get("type") == "URL":
+            val = (v.get("data") or {}).get("value")
+            if isinstance(val, str):
+                return val
+    return f"https://doi.org/{doi}"
 
 
 def _query_openalex_source(source_id: str) -> dict[str, Any] | None:
@@ -215,25 +246,44 @@ def _query_openalex_source(source_id: str) -> dict[str, Any] | None:
     return _http_get_json(f"https://api.openalex.org/sources/{sid}")
 
 
-def _extract_crossref_year(cr: dict[str, Any]) -> int | None:
-    for key in ("published-print", "published-online", "issued", "created"):
-        parts = ((cr.get(key) or {}).get("date-parts") or [[]])[0]
-        if parts and isinstance(parts[0], int):
-            return parts[0]
-    return None
+def _collect_valid_years(
+    cr: dict[str, Any] | None,
+    oa: dict[str, Any] | None,
+    dc: dict[str, Any] | None,
+) -> set[int]:
+    years: set[int] = set()
+    if cr:
+        for key in ("published-print", "published-online", "issued", "published"):
+            parts = ((cr.get(key) or {}).get("date-parts") or [[]])[0]
+            if parts and isinstance(parts[0], int):
+                years.add(parts[0])
+    if oa and isinstance(oa.get("publication_year"), int):
+        years.add(oa["publication_year"])
+    if dc and isinstance(dc.get("publicationYear"), int):
+        years.add(dc["publicationYear"])
+    return years
 
 
 def _classify_version(
     parsed: ParsedRef,
     cr: dict[str, Any] | None,
     oa: dict[str, Any] | None,
+    dc: dict[str, Any] | None,
+    handle_url: str | None,
 ) -> tuple[str, list[str]]:
-    """Determine publication version status and actionable notes."""
     notes: list[str] = []
 
     if oa and oa.get("is_retracted"):
         notes.append("OpenAlex 标记该文献已被撤稿（Retracted），强烈建议移除或替换！")
         return "已撤稿（高危）", notes
+
+    if dc and not cr:
+        res_type = ((dc.get("types") or {}).get("resourceTypeGeneral") or "").lower()
+        if res_type == "dataset":
+            return "正式数据集 / 仓储归档（DataCite）", notes
+        if res_type in {"conferencepaper", "journalarticle", "text"}:
+            return "正式发表版（DataCite）", notes
+        return f"已归档版本（DataCite: {res_type or 'verified'}）", notes
 
     cr_type = (cr or {}).get("type", "")
     oa_type = (oa or {}).get("type", "")
@@ -241,11 +291,9 @@ def _classify_version(
     oa_ver = prim_loc.get("version") or ""
     src_type = ((prim_loc.get("source") or {}).get("type") or "").lower()
 
-    # Check if Crossref explicitly links a preprint to its published version
     relation = (cr or {}).get("relation") or {}
     preprint_of = relation.get("is-preprint-of") or []
 
-    # Check if OpenAlex has a journal/conference location even when cited as arXiv
     all_locs = (oa or {}).get("locations") or []
     published_journal_loc = None
     for loc in all_locs:
@@ -257,7 +305,7 @@ def _classify_version(
     is_preprint_record = (
         cr_type == "posted-content"
         or oa_type == "preprint"
-        or src_type == "repository"
+        or (src_type == "repository" and not parsed.has_vol_issue_page)
         or (parsed.arxiv_id is not None and not parsed.doi)
     )
 
@@ -281,6 +329,7 @@ def _classify_version(
         or (cr or {}).get("page")
         or ((oa or {}).get("biblio") or {}).get("volume")
         or ((oa or {}).get("biblio") or {}).get("first_page")
+        or parsed.has_vol_issue_page
     )
 
     if cr_type in {"journal-article", "proceedings-article", "book-chapter"} or oa_ver == "publishedVersion":
@@ -292,6 +341,9 @@ def _classify_version(
             return "录用未定稿版（Accepted）", notes
         return "正式发表版", notes
 
+    if handle_url:
+        return "DOI 已解析验证", notes
+
     if has_online and not has_vol_or_page:
         notes.append("仅检测到在线版本记录，缺少卷期页码。")
         return "在线版（待核对卷期）", notes
@@ -302,6 +354,7 @@ def _classify_version(
 def _assess_quality(
     cr: dict[str, Any] | None,
     oa: dict[str, Any] | None,
+    dc: dict[str, Any] | None,
     source_meta: dict[str, Any] | None,
     version_status: str,
 ) -> tuple[str, dict[str, Any]]:
@@ -315,9 +368,10 @@ def _assess_quality(
     venue_name = (
         prim_src.get("display_name")
         or (((cr or {}).get("container-title") or [""])[0])
+        or (dc.get("publisher") if dc else "")
         or "未知来源"
     )
-    venue_type = prim_src.get("type") or (cr or {}).get("type") or "unknown"
+    venue_type = prim_src.get("type") or (cr or {}).get("type") or ("datacite" if dc else "unknown")
 
     stats = (source_meta or {}).get("summary_stats") or {}
     two_yr = stats.get("2yr_mean_citedness")
@@ -335,6 +389,8 @@ def _assess_quality(
         return "高危：已撤稿文献", metrics
     if "预印本" in version_status:
         return "预印本（未同行评审）", metrics
+    if "DataCite" in version_status or "DOI 已解析" in version_status:
+        return "权威 DOI 归档资源", metrics
 
     if (isinstance(two_yr, (int, float)) and two_yr >= 5.0) or (isinstance(h_idx, int) and h_idx >= 120) or (isinstance(cited, int) and cited >= 200):
         return "高影响力期刊 / 高被引", metrics
@@ -361,66 +417,106 @@ def verify_single_reference(parsed: ParsedRef, *, offline: bool = False) -> dict
 
     cr = None
     oa = None
+    dc = None
+    handle_url = None
+    authoritative_doi_hit = False
 
+    # 1. Exact DOI path first (Crossref -> OpenAlex -> DataCite -> doi.org Handle)
     if parsed.doi:
         cr = _query_crossref_by_doi(parsed.doi)
         oa = _query_openalex_by_doi(parsed.doi)
+        if cr is None:
+            dc = _query_datacite_by_doi(parsed.doi)
+        if cr is None and dc is None and oa is None:
+            handle_url = _verify_doi_handle(parsed.doi)
+        if cr is not None or oa is not None or dc is not None or handle_url is not None:
+            authoritative_doi_hit = True
     elif parsed.arxiv_id:
         arxiv_doi = f"10.48550/arXiv.{parsed.arxiv_id.split('v')[0]}"
         cr = _query_crossref_by_doi(arxiv_doi)
         oa = _query_openalex_by_doi(arxiv_doi)
         if oa is None and parsed.title_guess:
-            oa = _query_openalex_by_title(parsed.title_guess)
-    if cr is None and parsed.title_guess:
-        cr = _query_crossref_by_title(parsed.title_guess)
-    if oa is None and parsed.title_guess:
-        oa = _query_openalex_by_title(parsed.title_guess)
+            oa_cand, oa_sim = _query_openalex_by_title(parsed.title_guess)
+            if oa_sim >= MIN_FUZZY_CONFIDENCE:
+                oa = oa_cand
 
-    # Evaluate match confidence
+    # 2. Title fallback ONLY when no authoritative DOI hit (e.g., JMLR / no-DOI refs)
+    cr_sim, oa_sim = 0.0, 0.0
+    if not authoritative_doi_hit and parsed.title_guess:
+        if oa is None:
+            oa_cand, oa_sim = _query_openalex_by_title(parsed.title_guess)
+            if oa_sim >= MIN_FUZZY_CONFIDENCE:
+                oa = oa_cand
+        if cr is None:
+            cr_cand, cr_sim = _query_crossref_by_title(parsed.title_guess)
+            if cr_sim >= MIN_FUZZY_CONFIDENCE:
+                cr = cr_cand
+
+    # Extract matched title & confidence
     matched_title = ""
     if oa and (oa.get("display_name") or oa.get("title")):
         matched_title = oa.get("display_name") or oa.get("title")
     elif cr and (cr.get("title") or []):
         matched_title = cr["title"][0]
+    elif dc and (dc.get("titles") or []):
+        matched_title = dc["titles"][0].get("title") or ""
 
-    sim_title = _title_similarity(parsed.title_guess, matched_title) if matched_title else 0.0
-    sim_raw = _title_similarity(parsed.raw, matched_title) if matched_title else 0.0
-    best_sim = max(sim_title, sim_raw)
+    best_sim = 1.0 if authoritative_doi_hit else max(
+        _title_similarity(parsed.title_guess, matched_title) if matched_title else 0.0,
+        _title_similarity(parsed.raw, matched_title) if matched_title else 0.0,
+    )
 
-    matched_doi = (cr or {}).get("DOI") or ((oa or {}).get("doi") or "").replace("https://doi.org/", "") or None
-    matched_year = (oa or {}).get("publication_year") or (_extract_crossref_year(cr) if cr else None)
-
-    issues: list[str] = []
-    if not matched_title or (not parsed.doi and best_sim < 0.55):
+    # Guardrail: NEVER display garbage low-confidence candidates as "matched_title"
+    if not authoritative_doi_hit and (not matched_title or best_sim < MIN_FUZZY_CONFIDENCE):
         return {
             "index": parsed.index,
             "raw": parsed.raw,
             "status": "NOT_FOUND",
             "match_confidence": round(best_sim, 2),
-            "matched_title": matched_title or None,
-            "matched_doi": matched_doi,
-            "matched_year": matched_year,
+            "matched_title": None,
+            "matched_doi": None,
+            "matched_year": None,
             "version_status": "未检索到",
-            "quality_tier": "疑似幻觉或严重拼写错误",
+            "quality_tier": "疑似幻觉或待人工复核",
             "metrics": {},
-            "issues": ["在 Crossref 与 OpenAlex 中均未找到高置信度匹配，请核实是否为编造文献或标题/DOI 存在严重错误。"],
+            "issues": ["在 Crossref、OpenAlex 与 DataCite 中均未找到高置信度匹配（阈值 0.65），请核实标题拼写或是否为编造文献。"],
             "notes": [],
         }
 
-    if parsed.doi and matched_doi and parsed.doi.lower() != matched_doi.lower():
-        issues.append(f"DOI 不一致：引用为 {parsed.doi}，检索记录为 {matched_doi}")
+    matched_doi = (
+        (parsed.doi if authoritative_doi_hit else None)
+        or (cr or {}).get("DOI")
+        or (dc or {}).get("doi")
+        or ((oa or {}).get("doi") or "").replace("https://doi.org/", "")
+        or None
+    )
 
-    if parsed.year and matched_year and abs(parsed.year - matched_year) >= 1:
-        issues.append(f"年份不一致：引用写 {parsed.year}，权威记录为 {matched_year}")
+    valid_years = _collect_valid_years(cr, oa, dc)
+    matched_year = max(valid_years) if valid_years else None
 
-    if not parsed.doi and best_sim < 0.80:
-        issues.append(f"标题存在一定差异（相似度 {best_sim:.2f}），建议核对标题拼写：{matched_title}")
+    issues: list[str] = []
+    extra_notes: list[str] = []
+
+    if parsed.year and valid_years:
+        if parsed.year not in valid_years:
+            nearest_year = min(valid_years, key=lambda y: abs(y - parsed.year))
+            diff_y = abs(parsed.year - nearest_year)
+            if diff_y == 1:
+                extra_notes.append(
+                    f"年份口径提示：引用写 {parsed.year}，数据库记录为 {sorted(valid_years)}（通常为在线优先年与正式卷期年差 1 年，全稿口径统一即可）。"
+                )
+            else:
+                issues.append(f"年份不一致：引用写 {parsed.year}，权威记录为 {nearest_year}")
+
+    if not authoritative_doi_hit and best_sim < 0.80:
+        extra_notes.append(f"标题相似度 {best_sim:.2f}，建议核对标题：{matched_title}")
 
     source_id = (((oa or {}).get("primary_location") or {}).get("source") or {}).get("id")
     source_meta = _query_openalex_source(source_id) if source_id else None
 
-    version_status, notes = _classify_version(parsed, cr, oa)
-    quality_tier, metrics = _assess_quality(cr, oa, source_meta, version_status)
+    version_status, ver_notes = _classify_version(parsed, cr, oa, dc, handle_url)
+    notes = ver_notes + extra_notes
+    quality_tier, metrics = _assess_quality(cr, oa, dc, source_meta, version_status)
 
     if "已撤稿" in version_status:
         status = "RETRACTED"
@@ -437,7 +533,7 @@ def verify_single_reference(parsed: ParsedRef, *, offline: bool = False) -> dict
         "raw": parsed.raw,
         "status": status,
         "match_confidence": round(best_sim, 2),
-        "matched_title": matched_title,
+        "matched_title": matched_title or (f"DOI 已解析 ({parsed.doi})" if handle_url else None),
         "matched_doi": matched_doi,
         "matched_year": matched_year,
         "version_status": version_status,
@@ -478,7 +574,7 @@ def run_verify_references(
         res = verify_single_reference(parsed, offline=offline)
         results.append(res)
         if not offline and idx < len(raw_refs):
-            time.sleep(0.15)  # Polite rate limiting
+            time.sleep(0.12)
 
     summary = {
         "total": len(results),
@@ -494,7 +590,7 @@ def run_verify_references(
         "",
         f"- **来源**：`{source_label}`（共核验 **{summary['total']}** 条参考文献）",
         f"- **核验汇总**：✅ 正式通过 **{summary['verified']}** | 🟡 版本提示（预印本/在线优先） **{summary['version_warnings']}** | ⚠️ 元数据异常 **{summary['mismatches']}** | 🔴 疑似不存在/幻觉 **{summary['not_found']}** | 🚨 已撤稿 **{summary['retracted']}**",
-        "- **数据依据**：Crossref（DOI/出版日期/卷期与预印本关联）+ OpenAlex（被引数、期刊 2 年篇均被引、h-index、撤稿标记）。",
+        "- **数据依据**：Crossref + OpenAlex + DataCite + 官方 doi.org Handle API（自动区分在线优先年与卷期年，过滤低置信度误配）。",
         "",
         "| # | 状态 | 匹配标题 / 年份 | 期刊/来源 | 发表版本 | 质量参考（被引 / 期刊2年被引 / h指数） | 问题与建议 |",
         "|---|---|---|---|---|---|---|",
@@ -516,7 +612,7 @@ def run_verify_references(
         c2 = m.get("venue_2yr_mean_citedness")
         hi = m.get("venue_h_index")
         q_detail = f"{r['quality_tier']}（被引:{cited if cited is not None else '-'} / 2年被引:{c2 if c2 is not None else '-'} / h:{hi if hi is not None else '-'}）"
-        title_str = (r.get("matched_title") or r.get("title_guess") or r["raw"][:45])[:55]
+        title_str = (r.get("matched_title") or "（未找到高置信度匹配）")[:55]
         yr = r.get("matched_year") or r.get("cited_year") or "-"
         advice = "；".join((r.get("issues") or []) + (r.get("notes") or [])) or "无异常"
         lines.append(

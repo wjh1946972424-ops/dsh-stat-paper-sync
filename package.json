@@ -1,6 +1,6 @@
 {
   "name": "dsh-stat-paper-sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "面向统计与实证科研的 DeepSeek Harness 插件：自动核验代码输出与 Word 论文表文一致性、一键生成学术三线表、原位插入可编辑 Word 原生公式（OMML），并联网核验参考文献真实性、发表版本（正式版/在线优先/预印本）与期刊质量。",
   "type": "module",
   "main": "lib/index.js",
