@@ -35,6 +35,14 @@
     "three-line-table"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wjh1946972424-ops/dsh-stat-paper-sync.git"
+  },
+  "homepage": "https://github.com/wjh1946972424-ops/dsh-stat-paper-sync#readme",
+  "bugs": {
+    "url": "https://github.com/wjh1946972424-ops/dsh-stat-paper-sync/issues"
+  },
   "engines": {
     "node": ">=20"
   },

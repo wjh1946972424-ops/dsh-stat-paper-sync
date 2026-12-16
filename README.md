@@ -50,7 +50,7 @@ pip install -r python/requirements.txt
 在 DeepSeek Harness Desktop 的 **设置 → 插件** 中填入本仓库地址，或使用命令行：
 
 ```bash
-dsh plugin add https://github.com/<your-username>/dsh-stat-paper-sync.git
+dsh plugin add https://github.com/wjh1946972424-ops/dsh-stat-paper-sync.git
 ```
 
 安装后 Agent 会自动挂载 `stat_audit_paper`、`stat_make_three_line_table`、`stat_insert_equation`、`stat_verify_references` 四个工具，你可以直接对 Agent 说：
